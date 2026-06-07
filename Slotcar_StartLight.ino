@@ -1,9 +1,9 @@
-/* Slotcar Race Lights with Laptimer/counter v0.6
+/* Slotcar Race Lights with Laptimer/counter v0.7
  Author: Rotzbouf
- Date: 12/05/17
+ Date: 12/05/17 (v0.6), updated 07/06/26 (v0.7)
  Description:
   * Complete Code rewritten in v0.5
-    * Interrupt Routines are now as short as possible and only save the timestamp of activation 
+    * Interrupt Routines are now as short as possible and only save the timestamp of activation
   * When the Board is started up, it will show "READY!" in LCD
   * The starting phase will be initiated by pressing the START_RACE button. (Pin 48)
     * When start phase is initiated, "SET!" will be visible on LCD
@@ -20,11 +20,17 @@
     * No delay() used to ensure that interrupts are recorded correctly
   * Race Start Sequence rewritten to remove delay(), this will ensure propper interrupt timings
   * Early Start Detection shows a message on LCD
+  * v0.7 changes:
+    * Early start now actually stops the race (lights off, lap recording suspended) until BTN_START_RACE is pressed again
+    * Start light sequence rewritten as a non-blocking state machine, so buttons stay responsive during "SET!"
+    * Added randomSeed() so the start-light timing differs between power cycles
+    * Replaced the EEPROMAnything helper with EEPROM.put/EEPROM.get (only rewrites bytes that actually changed)
+    * Removed leftover Serial.begin() debug call
+    * Replaced magic numbers with named constants
 */
 
 #include <LiquidCrystal.h>
 #include <EEPROM.h>
-#include "EEPROMAnything.h"
 
 // Starting Light Pins
 const int LED_GREEN = 53;
@@ -40,13 +46,21 @@ const int TIMER_SLOT_2 = 3; // Pin 3 = Interrupt 1
 // LCD Pin Setup
 LiquidCrystal LCD(12, 11, 7, 6, 5, 4);
 
+// MISC Constants
+const float NO_TIME_RECORDED = 99.0;                  // Placeholder shown on LCD before any time has been recorded
+const float MIN_LAP_TIME_S = 1.0;                     // Laps shorter than this (seconds) are sensor bounce and get ignored
+const unsigned long RACE_NOT_STARTED = 0xFFFFFFFFUL;  // START_RACE_TIME sentinel while armed: any trigger before this is a false start
+const unsigned long START_DELAY_MIN_MS = 1000;        // Random delay range between start-light stages
+const unsigned long START_DELAY_MAX_MS = 3000;
+const unsigned long BTN_DEBOUNCE_DELAY = 100;
+
 // Variables for Timer
-float LAPTIME_SLOT1 = 99;
-float LAPTIME_SLOT2 = 99;
-float BESTLAP_SLOT1 = 99;
-float BESTLAP_SLOT2 = 99;
-float BESTLAP_ALL = 99;
-unsigned long START_RACE_TIME = 999999;
+float LAPTIME_SLOT1 = NO_TIME_RECORDED;
+float LAPTIME_SLOT2 = NO_TIME_RECORDED;
+float BESTLAP_SLOT1 = NO_TIME_RECORDED;
+float BESTLAP_SLOT2 = NO_TIME_RECORDED;
+float BESTLAP_ALL = NO_TIME_RECORDED;
+unsigned long START_RACE_TIME = RACE_NOT_STARTED;
 unsigned long STORE_OLD_TIME_SLOT1 = 0;
 unsigned long STORE_OLD_TIME_SLOT2 = 0;
 unsigned long STORE_NEW_TIME_SLOT1 = 0;
@@ -63,13 +77,11 @@ int LAPCOUNT_SLOT1 = 0;
 int LAPCOUNT_SLOT2 = 0;
 
 // MISC Variables
-float TR_OLD = 99;  // Variable to store Track Record from EEPROM
-boolean EARLY_START = false;
+float TR_OLD = NO_TIME_RECORDED;  // Variable to store Track Record from EEPROM
 
 // BTN Debounce Variables
 unsigned long BTN_START_DEBOUNCE_TIME = 0;
 unsigned long BTN_RESET_DEBOUNCE_TIME = 0;
-unsigned long BTN_DEBOUNCE_DELAY = 100;
 int BTN_START_CURRENT;
 int BTN_START_STATE;
 int BTN_START_LAST_STATE = HIGH;
@@ -77,11 +89,20 @@ int BTN_RESET_CURRENT;
 int BTN_RESET_STATE;
 int BTN_RESET_LAST_STATE = HIGH;
 
-// Start Race Sequence Variables
-unsigned long START_RACE_CURRENT_MILLIS;
-unsigned long START_RACE_PREV_MILLIS = 0;
-int RAND = 0;
-boolean RACE_STARTED = false;
+// Start Race Sequence State Machine
+enum RaceStage : byte {
+  STAGE_IDLE,          // Waiting for BTN_START_RACE to be pressed
+  STAGE_ALL_OFF,       // Armed, waiting to turn the red light on
+  STAGE_RED_ON,        // Red on, waiting to add yellow
+  STAGE_RED_YELLOW_ON, // Red+yellow on, waiting to turn red back off
+  STAGE_YELLOW_ON,     // Yellow on, waiting to go green
+  STAGE_GREEN_ON,      // Green on ("Go!"), waiting to turn the lights out
+  STAGE_RUNNING,       // Lights out, race/lap counting in progress
+  STAGE_FALSE_START    // Early start detected, waiting for a restart
+};
+RaceStage raceStage = STAGE_IDLE;
+unsigned long stageStartMillis = 0;
+unsigned long stageDelayMs = 0;
 
 // Pin Setup
 void setup() {
@@ -94,11 +115,11 @@ void setup() {
   pinMode(TIMER_SLOT_2, INPUT);
   attachInterrupt(0, GET_LAPTIME1, FALLING);
   attachInterrupt(1, GET_LAPTIME2, FALLING);
+  randomSeed(analogRead(A0)); // Analog noise on an unconnected pin: makes the start-light timing differ each power-up (use any unused analog pin on your wiring)
   LCD.begin(20, 4);
   LCD.clear();
   LCD.setCursor(7, 2);
   LCD.print("READY!");
-  Serial.begin(9600);  // remove in final code
 }
 
 void GET_LAPTIME1 () {
@@ -114,69 +135,22 @@ void GET_LAPTIME2 () {
 void loop() {
   // Debounce BTN_START_RACE
   BTN_START_CURRENT = digitalRead(BTN_START_RACE);
-  if (BTN_START_CURRENT != BTN_START_LAST_STATE){
+  if (BTN_START_CURRENT != BTN_START_LAST_STATE) {
     BTN_START_DEBOUNCE_TIME = millis();
   }
   if ((millis() - BTN_START_DEBOUNCE_TIME) > BTN_DEBOUNCE_DELAY) {
     if (BTN_START_CURRENT != BTN_START_STATE) {
       BTN_START_STATE = BTN_START_CURRENT;
       if (BTN_START_STATE == LOW) {
-        RACE_STARTED = false; // Set value to false when button is pushed
-        EARLY_START = false;
-        RAND = random(1000,3000);
-        START_RACE_CURRENT_MILLIS = millis();
-        START_RACE_PREV_MILLIS = START_RACE_CURRENT_MILLIS;
-        LCD.clear();
-        LCD.setCursor(8, 2);
-        LCD.print("SET!");
-        while (RACE_STARTED == false) {
-          if (START_RACE_CURRENT_MILLIS >= START_RACE_PREV_MILLIS + RAND && digitalRead(LED_RED) == LOW && digitalRead(LED_YEL) == LOW && digitalRead(LED_GREEN) == LOW) {
-            digitalWrite(LED_RED, HIGH);
-            START_RACE_PREV_MILLIS = START_RACE_CURRENT_MILLIS;
-          }
-          if (START_RACE_CURRENT_MILLIS >= START_RACE_PREV_MILLIS + RAND && digitalRead(LED_RED) == HIGH && digitalRead(LED_YEL) == LOW && digitalRead(LED_GREEN) == LOW) {
-            digitalWrite(LED_YEL, HIGH);
-            START_RACE_PREV_MILLIS = START_RACE_CURRENT_MILLIS;
-          }
-          if (START_RACE_CURRENT_MILLIS >= START_RACE_PREV_MILLIS + RAND && digitalRead(LED_RED) == HIGH && digitalRead(LED_YEL) == HIGH && digitalRead(LED_GREEN) == LOW) {
-            digitalWrite(LED_RED, LOW);
-            START_RACE_PREV_MILLIS = START_RACE_CURRENT_MILLIS;
-          }
-          if (START_RACE_CURRENT_MILLIS >= START_RACE_PREV_MILLIS + RAND && digitalRead(LED_RED) == LOW && digitalRead(LED_YEL) == HIGH && digitalRead(LED_GREEN) == LOW) {
-            digitalWrite(LED_YEL, LOW);
-            LCD.clear();
-            LCD.setCursor(9, 2);
-            LCD.print("Go!");
-            digitalWrite(LED_GREEN, HIGH);
-            START_RACE_PREV_MILLIS = START_RACE_CURRENT_MILLIS;
-            LAPCOUNT_SLOT1 = 0;
-            LAPCOUNT_SLOT2 = 0;
-            START_RACE_TIME = millis();
-            LAPTIME_SLOT1 = 99;
-            LAPTIME_SLOT2 = 99;
-            BESTLAP_SLOT1 = 99;
-            BESTLAP_SLOT2 = 99;
-            BESTLAP_ALL = 99;
-            STORE_OLD_TIME_SLOT1 = 0;
-            STORE_OLD_TIME_SLOT2 = 0;
-            STORE_NEW_TIME_SLOT1 = 0;
-            STORE_NEW_TIME_SLOT2 = 0;
-          }
-          if (START_RACE_CURRENT_MILLIS >= START_RACE_PREV_MILLIS + RAND && digitalRead(LED_RED) == LOW && digitalRead(LED_YEL) == LOW && digitalRead(LED_GREEN) == HIGH) {
-            digitalWrite(LED_GREEN, LOW);
-            START_RACE_PREV_MILLIS = START_RACE_CURRENT_MILLIS;
-            RACE_STARTED = true;
-          }
-          START_RACE_CURRENT_MILLIS = millis();
-        }
+        ARM_START_SEQUENCE();
       }
     }
   }
   BTN_START_LAST_STATE = BTN_START_CURRENT;
-  
+
   // Debounce BTN_RESET_TR
   BTN_RESET_CURRENT = digitalRead(BTN_RESET_TR);
-  if (BTN_RESET_CURRENT != BTN_RESET_LAST_STATE){
+  if (BTN_RESET_CURRENT != BTN_RESET_LAST_STATE) {
     BTN_RESET_DEBOUNCE_TIME = millis();
   }
   if ((millis() - BTN_RESET_DEBOUNCE_TIME) > BTN_DEBOUNCE_DELAY) {
@@ -188,50 +162,128 @@ void loop() {
     }
   }
   BTN_RESET_LAST_STATE = BTN_RESET_CURRENT;
-  
+
+  UPDATE_START_SEQUENCE();
+
   if (PROCESS_TIME1 == true) {
     GET_LAPTIME1_TIME = GET_LAPTIME1_TIME / 1000;
-    if (GET_LAPTIME1_TIME < START_RACE_TIME) {
-      EARLY_START = true;
-    }
-    else {
-      CALCULATE_LAPTIME1();
+    if (raceStage != STAGE_IDLE && raceStage != STAGE_FALSE_START) {
+      if (GET_LAPTIME1_TIME < START_RACE_TIME) {
+        TRIGGER_FALSE_START();
+      }
+      else {
+        CALCULATE_LAPTIME1();
+      }
     }
     PROCESS_TIME1 = false;
   }
-  
+
   if (PROCESS_TIME2 == true) {
     GET_LAPTIME2_TIME = GET_LAPTIME2_TIME / 1000;
-    if (GET_LAPTIME2_TIME < START_RACE_TIME) {
-      EARLY_START = true;
-    }
-    else {
-      CALCULATE_LAPTIME2();
+    if (raceStage != STAGE_IDLE && raceStage != STAGE_FALSE_START) {
+      if (GET_LAPTIME2_TIME < START_RACE_TIME) {
+        TRIGGER_FALSE_START();
+      }
+      else {
+        CALCULATE_LAPTIME2();
+      }
     }
     PROCESS_TIME2 = false;
   }
+}
 
-  if (EARLY_START == true) {
-    // Early Start Detected
-    LCD.clear();
-    LCD.setCursor(5, 0);
-    LCD.print("Early Start");
-    LCD.setCursor(6, 1);
-    LCD.print("detected");
-    LCD.setCursor(2, 3);
-    LCD.print("Restart the Race");
+// Arms the random start-light sequence. Ignored while the lights are already mid-sequence.
+void ARM_START_SEQUENCE() {
+  if (raceStage != STAGE_IDLE && raceStage != STAGE_RUNNING && raceStage != STAGE_FALSE_START) {
+    return;
   }
+  digitalWrite(LED_RED, LOW);
+  digitalWrite(LED_YEL, LOW);
+  digitalWrite(LED_GREEN, LOW);
+  stageDelayMs = random(START_DELAY_MIN_MS, START_DELAY_MAX_MS);
+  stageStartMillis = millis();
+  START_RACE_TIME = RACE_NOT_STARTED; // Any sensor trigger before green now counts as a false start
+  raceStage = STAGE_ALL_OFF;
+  LCD.clear();
+  LCD.setCursor(8, 2);
+  LCD.print("SET!");
+}
+
+// Steps the start lights through their stages without blocking loop(); each stage waits stageDelayMs.
+void UPDATE_START_SEQUENCE() {
+  if (raceStage == STAGE_IDLE || raceStage == STAGE_RUNNING || raceStage == STAGE_FALSE_START) {
+    return;
+  }
+  if (millis() - stageStartMillis < stageDelayMs) {
+    return;
+  }
+  stageStartMillis = millis();
+  switch (raceStage) {
+    case STAGE_ALL_OFF:
+      digitalWrite(LED_RED, HIGH);
+      raceStage = STAGE_RED_ON;
+      break;
+    case STAGE_RED_ON:
+      digitalWrite(LED_YEL, HIGH);
+      raceStage = STAGE_RED_YELLOW_ON;
+      break;
+    case STAGE_RED_YELLOW_ON:
+      digitalWrite(LED_RED, LOW);
+      raceStage = STAGE_YELLOW_ON;
+      break;
+    case STAGE_YELLOW_ON:
+      digitalWrite(LED_YEL, LOW);
+      digitalWrite(LED_GREEN, HIGH);
+      LCD.clear();
+      LCD.setCursor(9, 2);
+      LCD.print("Go!");
+      LAPCOUNT_SLOT1 = 0;
+      LAPCOUNT_SLOT2 = 0;
+      LAPTIME_SLOT1 = NO_TIME_RECORDED;
+      LAPTIME_SLOT2 = NO_TIME_RECORDED;
+      BESTLAP_SLOT1 = NO_TIME_RECORDED;
+      BESTLAP_SLOT2 = NO_TIME_RECORDED;
+      BESTLAP_ALL = NO_TIME_RECORDED;
+      STORE_OLD_TIME_SLOT1 = 0;
+      STORE_OLD_TIME_SLOT2 = 0;
+      STORE_NEW_TIME_SLOT1 = 0;
+      STORE_NEW_TIME_SLOT2 = 0;
+      START_RACE_TIME = millis();
+      raceStage = STAGE_GREEN_ON;
+      break;
+    case STAGE_GREEN_ON:
+      digitalWrite(LED_GREEN, LOW);
+      raceStage = STAGE_RUNNING;
+      break;
+    default:
+      break;
+  }
+}
+
+// Stops the race immediately: lights off, lap recording suspended until BTN_START_RACE is pressed again
+void TRIGGER_FALSE_START() {
+  raceStage = STAGE_FALSE_START;
+  digitalWrite(LED_RED, LOW);
+  digitalWrite(LED_YEL, LOW);
+  digitalWrite(LED_GREEN, LOW);
+  LCD.clear();
+  LCD.setCursor(5, 0);
+  LCD.print("Early Start");
+  LCD.setCursor(6, 1);
+  LCD.print("detected");
+  LCD.setCursor(2, 3);
+  LCD.print("Restart the Race");
 }
 
 void CALCULATE_LAPTIME1() {
   STORE_NEW_TIME_SLOT1 = GET_LAPTIME1_TIME;
   if (LAPCOUNT_SLOT1 == 0) {
     STORE_OLD_TIME_SLOT1 = START_RACE_TIME;
-  }  
+  }
   LAPTIME_SLOT1 = STORE_NEW_TIME_SLOT1 - STORE_OLD_TIME_SLOT1;
-  LAPTIME_SLOT1 = LAPTIME_SLOT1 / 1000;  
-  STORE_OLD_TIME_SLOT1 = STORE_NEW_TIME_SLOT1;  
-  if (LAPTIME_SLOT1 > 1) {
+  LAPTIME_SLOT1 = LAPTIME_SLOT1 / 1000;
+  STORE_OLD_TIME_SLOT1 = STORE_NEW_TIME_SLOT1;
+  if (LAPTIME_SLOT1 > MIN_LAP_TIME_S) {
     LAPCOUNT_SLOT1 = LAPCOUNT_SLOT1 + 1;
     if (BESTLAP_SLOT1 > LAPTIME_SLOT1) {
       BESTLAP_SLOT1 = LAPTIME_SLOT1;
@@ -248,11 +300,11 @@ void CALCULATE_LAPTIME2() {
   STORE_NEW_TIME_SLOT2 = GET_LAPTIME2_TIME;
   if (LAPCOUNT_SLOT2 == 0) {
     STORE_OLD_TIME_SLOT2 = START_RACE_TIME;
-  }  
+  }
   LAPTIME_SLOT2 = STORE_NEW_TIME_SLOT2 - STORE_OLD_TIME_SLOT2;
-  LAPTIME_SLOT2 = LAPTIME_SLOT2 / 1000;  
-  STORE_OLD_TIME_SLOT2 = STORE_NEW_TIME_SLOT2;  
-  if (LAPTIME_SLOT2 > 1) {
+  LAPTIME_SLOT2 = LAPTIME_SLOT2 / 1000;
+  STORE_OLD_TIME_SLOT2 = STORE_NEW_TIME_SLOT2;
+  if (LAPTIME_SLOT2 > MIN_LAP_TIME_S) {
     LAPCOUNT_SLOT2 = LAPCOUNT_SLOT2 + 1;
     if (BESTLAP_SLOT2 > LAPTIME_SLOT2) {
       BESTLAP_SLOT2 = LAPTIME_SLOT2;
@@ -287,30 +339,30 @@ void LCDPrint() {
   LCD.print(BESTLAP_SLOT2,3);
   LCD.setCursor(0, 3);
   LCD.print("Track Record: ");
-  LCD.print(BESTLAP_ALL,3);  
+  LCD.print(BESTLAP_ALL,3);
 }
 
 void UPDATE_TR() {
-  EEPROM_readAnything(0, TR_OLD); // Read saved data from EEPROM
-  if (TR_OLD < 1) {
-    TR_OLD = 99;  // if time is lower than 1s, set Record to 99s
+  EEPROM.get(0, TR_OLD); // Read saved data from EEPROM
+  if (TR_OLD < MIN_LAP_TIME_S) {
+    TR_OLD = NO_TIME_RECORDED;  // if time is lower than 1s, set Record to 99s
   }
-  if (BESTLAP_ALL < TR_OLD){
-    EEPROM_writeAnything(0, BESTLAP_ALL);  // Write new Track record to EEPROM
+  if (BESTLAP_ALL < TR_OLD) {
+    EEPROM.put(0, BESTLAP_ALL);  // Write new Track record to EEPROM (only changed bytes are rewritten)
   }
   else {
     BESTLAP_ALL = TR_OLD;
   }
 }
 
-void CLEAR_EEPROM(){
+void CLEAR_EEPROM() {
   LCD.clear();
   LCD.setCursor(4, 1);
   LCD.print("Clearing");
   LCD.setCursor(4, 2);
   LCD.print("EEPROM");
-  for (int i = 0 ; i < sizeof(BESTLAP_ALL) ; i++) {
-    EEPROM.write(i, 0);
+  for (int i = 0; i < (int)sizeof(BESTLAP_ALL); i++) {
+    EEPROM.update(i, 0);
   }
   LCD.print(" done");
 }
