@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install core and libraries
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install arduino:avr
+          arduino-cli lib install LiquidCrystal
+      - name: Compile for Arduino Mega
+        # arduino-cli needs the sketch folder to match the .ino name
+        run: |
+          mkdir -p build/Slotcar_StartLight
+          cp Slotcar_StartLight.ino build/Slotcar_StartLight/
+          arduino-cli compile --fqbn arduino:avr:mega build/Slotcar_StartLight
